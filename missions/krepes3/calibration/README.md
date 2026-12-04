@@ -54,8 +54,8 @@ diameter in mm, so the pinhole is `a=0.7`.
   levels with an aperture under `absolute_min_aperture_mm` (3 mm) are **relative**, like an ND: the fit
   measures the pinhole's real area from the settings it shares with the large-aperture levels, and reports
   an *effective aperture* in µm. On the simulated camera it recovers the diameter to 0.1 %.
-- Type `abs=1` at the prompt only if you have measured the pinhole under a calibrated microscope and want it
-  in the absolute fit.
+- Once the pinhole has been measured under a calibrated microscope, put it in the absolute fit at analysis
+  time: `APERTURE_MEASURED_MM` and `ABSOLUTE_APERTURES_MM` in `analyze_radcal.py`. No recapture needed.
 - **Don't jump straight from 25.4 mm to the pinhole.** 3.1 OD is more than the 1.4 OD signal window, so
   no setting could be measured on both sides and the pinhole levels would not tie in. The script's
   "next level" suggestion keeps at least 5 measured settings in common (`min_bridges`). It offers the swap
@@ -192,13 +192,27 @@ camera. The tests run it end to end and check that the fit recovers the simulate
    reaches 0 DN, the black level is clipping it and the background mean is biased. Those settings are
    marked `clipped` and left out. **Check the flight frames for the same pile-up at 0:** if they have it,
    their photometry is biased whatever this calibration says.
-2. **The levels.** For each level the script asks for its set-up. Press Enter to accept the plan, or type
-   changes, for example `d=2000 a=10 nd=1.0+0.3 pos=centre note=...`. Then it:
+2. **The levels.** For each level a window opens with the suggested set-up and the options to reach it.
+   - Tick the checklist.
+   - Enter 2-3 laser readings. It shows the mean, and warns if they spread more than 3 mm.
+   - Pick the aperture from the list and tick the ND filters in the beam.
+   - Choose the field position and add a note if you want one.
+
+   There is no allowed distance range: use whatever the room allows. The window compares the set-up's
+   expected brightness with the suggestion and warns if it is off by more than 30 %. That catches a
+   mistyped distance or a forgotten filter, and you can still start if the change was intended.
+   "Start level" stays disabled until everything is ticked and entered. Set `input_mode="terminal"` for
+   typed prompts instead (`d=2000 a=0.7 nd=1.0+0.3 pos=centre note=...`); the session also falls back to
+   these if there is no display.
+
+   Then the script:
    - surveys (finds a readable exposure, locates the source, sizes the aperture and the annulus);
    - captures every grid setting predicted to read 3-80 % of full scale at the source peak, in random
      order, with a monitor setting re-measured for lamp drift;
    - takes frames until the summed signal reaches 0.3 % precision (10 to 60 frames);
-   - asks you to cap the port for the blocked check;
+   - asks you to cap the **sphere port** for the blocked check: black cover on the port, lamp on, camera
+     untouched with the lens cap off. It measures the stray light left in the aperture. Capping the camera
+     would only measure dark, which the annulus already removes;
    - prints what is still missing, with options to reach it (distance, aperture or ND).
 3. **The grid.** Gains 0 dB to the camera maximum in 3 dB steps, against exposures 0.1-500 ms at 4 per
    decade. Added to that:
@@ -206,8 +220,8 @@ camera. The tests run it end to end and check that the fit recovers the simulate
    - the four flight settings themselves: 36.0, 21.26, 34.24 and 37.66 dB at 49.997 ms.
 
    Settings measured at more than one level tie the levels together.
-4. **Interrupting and resuming.** Ctrl+C ends a level early and keeps its data. `q` at the prompt ends the
-   session. Rerunning with the same `name` resumes.
+4. **Interrupting and resuming.** Ctrl+C ends a level early and keeps its data. "Finish session" in the
+   window (or `q` at a typed prompt) ends the session. Rerunning with the same `name` resumes.
 
 **Reaching the flight gains.** The sphere is far brighter than the target. At 36 dB and 50 ms you need
 about 3-4 OD less light than at 0 dB and 1 ms. The script suggests how to get there: farther, a smaller

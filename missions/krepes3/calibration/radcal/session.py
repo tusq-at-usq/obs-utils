@@ -79,7 +79,6 @@ class Settings:
     filter_fwhm_nm: float = 10.0
     apertures_mm: list = field(default_factory=lambda: [25.4])
     nd_filters: list = field(default_factory=lambda: [0.1, 0.2, 0.3, 0.4, 0.6, 1.0, 2.0, 3.0, 4.0])
-    distance_range_mm: tuple = (800.0, 5000.0)
     pupil_offset_guess_mm: float = 40.0
     absolute_min_aperture_mm: float = 3.0  # smaller apertures (pinholes) are relative unless the level says abs=1
     min_bridges: int = 5  # the suggested next level keeps at least this many measured settings in its window
@@ -89,6 +88,7 @@ class Settings:
     fake_camera: bool = False
     fake_truth: dict = field(default_factory=dict)
     scripted_inputs: list | None = None  # answers to the prompts, for unattended rehearsals and tests
+    input_mode: str = "window"  # "window": a form per level (checked entries, no typing); "terminal": typed prompts
     run_analysis: bool = True
     progress_page: bool = True  # calibration_data/<name>/progress.html, rewritten as the session runs
     open_page: bool = True  # open it in the browser at the start
@@ -193,6 +193,8 @@ class Session:
         self.log_path = self.folder / "session_log.txt"
         self.page = None  # the live progress page (radcal.progress.Progress), created in run()
         self._ap = None
+        self.gui = None  # radcal.gui.Gui when input_mode == "window"
+        self.advice = ""  # the last suggestion, shown in the level window
 
     # ------------------------------------------------------------------ io
     def log(self, msg: str = "") -> None:
@@ -206,7 +208,8 @@ class Session:
     def ask(self, prompt: str) -> str:
         if self.page is not None:
             first = next((ln.strip() for ln in prompt.splitlines() if ln.strip()), prompt)
-            self.page.set(**{"WAITING FOR YOU": first.rstrip(": ") + " (answer in the terminal)"})
+            where = "the window" if self.gui is not None else "the terminal"
+            self.page.set(**{"WAITING FOR YOU": first.rstrip(": ") + f" (answer in {where})"})
             self.page.write(force=True)
         if self._answers is not None:
             ans = self._answers.pop(0) if self._answers else "q"
@@ -477,7 +480,19 @@ class Session:
         self.store.update_level(level)
 
         if s.blocked_check:
-            a = self.ask("  Blocked check: cap the source port (lamp stays on, camera untouched). Enter = capture, s = skip: ")
+            txt = ("Blocked check: put the black cover over the SPHERE PORT (lamp stays on; do not touch the "
+                   "camera, the lens cap stays OFF). It measures stray light left in the aperture.")
+            if self.gui is not None:
+                self.log("  " + txt)
+                if self.page is not None:
+                    self.page.set(**{"WAITING FOR YOU": "blocked check: cap the sphere port (answer in the window)"})
+                    self.page.write(force=True)
+                go = self.gui.confirm("Blocked check", txt, "Port is capped: capture", "Skip")
+                if self.page is not None:
+                    self.page.set(**{"WAITING FOR YOU": None})
+                a = "" if go else "s"
+            else:
+                a = self.ask("  " + txt + " Enter = capture, s = skip: ")
             if a.lower() != "s":
                 if hasattr(self.cam, "scene"):
                     self.cam.scene["blocked"] = True
@@ -517,7 +532,9 @@ class Session:
             last = levels[-1] if levels else level
             dimmed = any(lv.get("nd") or not lv.get("absolute") for lv in levels[:-1])
             if last.get("absolute") and dimmed:
-                msg = "SESSION COMPLETE: every reachable setting is measured and the final drift check is done. Press q."
+                msg = ("SESSION COMPLETE: every reachable setting is measured and the final drift check is done. "
+                       "Finish the session (q, or 'Finish session' in the window).")
+                self.advice = msg
                 self.log("\n  " + msg)
                 if self.page is not None:
                     self.page.set(**{"next level": msg})
@@ -525,7 +542,8 @@ class Session:
             sweep = [lv["distance_mm"] for lv in levels if lv.get("absolute")]
             d_rep = 2000.0 if 2000.0 in sweep else (float(np.median(sweep)) if sweep else 2000.0)
             msg = (f"All reachable settings are measured. LAST STEP: back to the open port, no ND, d = {d_rep:g} mm "
-                   "(a repeat of an earlier level: the whole-session drift check), then q.")
+                   "(a repeat of an earlier level: the whole-session drift check), then finish.")
+            self.advice = msg
             self.log("\n  " + msg)
             if self.page is not None:
                 self.page.set(**{"next level": msg})
@@ -557,7 +575,7 @@ class Session:
         x = level["distance_mm"] + s.pupil_offset_guess_mm
         new_d = np.sqrt(F) * x - s.pupil_offset_guess_mm
         opts = []
-        if s.distance_range_mm[0] <= new_d <= s.distance_range_mm[1]:
+        if new_d > 0:
             opts.append(f"move to d = {new_d:.0f} mm")
         od_cur = level.get("nd_od_nominal", 0.0)
         for a2 in s.apertures_mm:  # another aperture, at the distance that gives the same step
@@ -567,7 +585,7 @@ class Session:
             for keep_nd in ((True, False) if od_cur > 0 else (True,)):
                 gain = 1.0 if keep_nd else 10**od_cur
                 d2 = x * (a2 / level["aperture_mm"]) * np.sqrt(F * gain) - s.pupil_offset_guess_mm
-                if s.distance_range_mm[0] <= d2 <= s.distance_range_mm[1]:
+                if d2 > 0:
                     what = "same ND" if keep_nd or not od_cur else "ND off (approx.: nominal OD)"
                     opts.append(f"aperture {a2:g} mm at d = {d2:.0f} mm, {what}")
         od_now = level.get("nd_od_nominal", 0.0)
@@ -576,14 +594,16 @@ class Session:
             opts.append(f"ND stack of about OD {od_want:.1f} nominal (OD at 940 nm is lower than the label; the fit measures it)")
         elif od_now > 0:
             opts.append("remove the ND")
-        self.log("  options: " + ("; ".join(opts) if opts else "none in range: change two things at once"))
+        self.log("  options: " + ("; ".join(opts) if opts else "none: change two things at once"))
+        self.advice = (f"Covers {best_n} missing settings, {n_bridge} shared with earlier levels. Equivalent options "
+                       "(pick what the room allows): " + ("; ".join(opts) if opts else "change two things at once"))
         if self.page is not None:
             self.page.set(**{"next level": f"{best_n} missing settings fit a level {F if F > 1 else 1 / F:.3g}x {word} "
                                            f"({n_bridge} shared with earlier levels): "
                                            + ("; ".join(opts) if opts else "change two things at once")})
         if remaining and F < 1 and not opts:
             self.log("  the missing settings may simply be too dark for this source (lowest gain x shortest exposures)")
-        return dict(level, distance_mm=round(float(np.clip(new_d, *s.distance_range_mm)), 0))
+        return dict(level, distance_mm=round(float(max(new_d, 100.0)), 0))
 
     # ------------------------------------------------------------------ black level
     def black_level_check(self) -> list[dict]:
@@ -630,6 +650,16 @@ class Session:
 
                     webbrowser.open(self.page.path.resolve().as_uri())
                     print(f"progress page: {self.page.path}")
+            if s.input_mode == "window" and self._answers is None:
+                try:
+                    from .gui import Gui, available
+
+                    if available():
+                        self.gui = Gui()
+                    else:
+                        print("no display: typed prompts in the terminal instead of the input window")
+                except ImportError as exc:
+                    print(f"input window unavailable ({exc}): typed prompts in the terminal instead")
             black = self.black_level_check()
             if self.page is not None:
                 self.page.black = black
@@ -677,17 +707,32 @@ class Session:
                           "  1. place the source (mark the floor), on axis;  2. lens cap ON, laser distance (2-3 readings);\n"
                           "  3. LENS CAP OFF, port uncapped, ND / pinhole as entered;  4. enter it:\n"
                           "  (Enter = as shown; or e.g. 'd=2000 a=0.7 nd=1.0+0.3 pos=centre note=...'; q = finish): ")
-                try:
-                    ans = self.ask(prompt)
-                except (KeyboardInterrupt, EOFError):
-                    ans = "q"
-                if ans.lower() in ("q", "quit", "exit"):
-                    break
-                try:
-                    lv = self.parse_level(ans, default)
-                except ValueError as exc:
-                    self.log(f"  {exc}")
-                    continue
+                if self.gui is not None:
+                    n = len(levels) + 1
+                    self.log(f"\nLevel {n}: fill in the window (suggested: {self.describe(self.parse_level('', default))})")
+                    if self.page is not None:
+                        self.page.set(**{"WAITING FOR YOU": f"set up level {n} and fill in the Level {n} window"})
+                        self.page.write(force=True)
+                    positions = sorted({str(x.get("pos", "centre")) for x in levels} | {"centre", "corner"})
+                    lv = self.gui.level(n, self.parse_level("", default), self.advice, s, positions, self.parse_level)
+                    if self.page is not None:
+                        self.page.set(**{"WAITING FOR YOU": None})
+                    if lv is None:
+                        self.log("  finished from the window")
+                        break
+                    self.advice = ""
+                else:
+                    try:
+                        ans = self.ask(prompt)
+                    except (KeyboardInterrupt, EOFError):
+                        ans = "q"
+                    if ans.lower() in ("q", "quit", "exit"):
+                        break
+                    try:
+                        lv = self.parse_level(ans, default)
+                    except ValueError as exc:
+                        self.log(f"  {exc}")
+                        continue
                 lv["level_id"] = 1 + max((x["level_id"] for x in levels), default=0)
                 # absolute = sets the absolute scale: no ND, on axis, and an aperture whose area is known well
                 # (a small pinhole's area is uncertain by several %: by default it is fitted, like an ND)

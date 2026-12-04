@@ -47,9 +47,9 @@ def test_photometry_recovers_flux():
 def fake_session(tmp_path_factory):
     root = tmp_path_factory.mktemp("radcal")
     levels = ["", "d=1500", "d=2000", "d=3000", "d=4000",           # absolute sweep
-              "d=4000 nd=1", "d=5000 nd=2", "nd=3",                  # open port + ND, towards the high gains
+              "d=4000 nd=1", "d=5000 nd=2", "d=5000 nd=3",           # open port + ND, towards the high gains
               "d=1500 a=0.7 nd=", "d=3000",                          # the pinhole (relative: its area is fitted)
-              "d=5000 a=50.8 nd=4", "nd=4+1",
+              "d=5000 a=50.8 nd=4", "d=5000 nd=4+1",
               "d=2000 nd= pos=corner"]                               # one off-axis level
     answers = []
     for lv in levels:

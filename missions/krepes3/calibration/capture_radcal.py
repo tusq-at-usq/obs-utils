@@ -6,10 +6,12 @@ Edit the SETTINGS below, then run from the obs-utils root:
 The camera is opened exactly as cam_filter_right.py opens it (krepes3_filt_right.yaml: Mono12, 2x2 sum
 binning), with auto exposure and gain off. Close the flight viewer first. See README.md for the set-up.
 
-Each *level* is one source set-up (distance, aperture, ND, field position). The script prompts for it,
-surveys, captures every grid setting that reads inside the window there, re-measures a monitor setting for
-lamp drift, optionally asks you to cap the port for a background check, and says what to change next.
-Ctrl+C ends a level early (its data are kept); 'q' at the prompt ends the session; rerun to resume.
+Each *level* is one source set-up (distance, aperture, ND, field position). A window asks for it (checklist,
+2-3 laser readings, aperture from a list, ND filters ticked; it warns if the set-up's brightness is not what was
+suggested), then the script surveys, captures every grid setting that reads inside the signal window there,
+re-measures a monitor setting for lamp drift, asks you to cap the SPHERE PORT for a background check, and
+suggests what to change next. Ctrl+C ends a level early (its data are kept); 'Finish session' in the window
+ends the session; rerun to resume.
 Progress page: calibration_data/<name>/progress.html (opens in the browser).
 The analysis runs at the end (or: uv run missions/krepes3/calibration/analyze_radcal.py).
 """
@@ -58,7 +60,6 @@ SETTINGS = Settings(
     # 'effective aperture'). A microscope diameter can be applied later in analyze_radcal.py, no recapture needed.
     apertures_mm=[PORT_DIAMETER_MM or 0.0, PINHOLE_DIAMETER_MM],
     nd_filters=[0.1, 0.2, 0.3, 0.4, 0.6, 1.0, 2.0, 3.0, 4.0],
-    distance_range_mm=(800.0, 5000.0),         # what the lab allows (aperture plate -> camera datum)
     pupil_offset_guess_mm=40.0,                # only used for suggestions / if a single distance is measured
 
     # Planned first levels (prompted one by one; Enter accepts, or type changes). The distance sweep with no ND
@@ -74,6 +75,9 @@ SETTINGS = Settings(
         dict(distance_mm=d, aperture_mm=PORT_DIAMETER_MM or 0.0, nd="", pos="centre")
         for d in (1500, 3000, 2000, 4000, 2500)
     ],
+
+    # --- input: "window" (a form per level, no typing) or "terminal" (typed prompts, e.g. over ssh)
+    input_mode="window",
 
     # --- rehearsal without the camera
     fake_camera=False,
