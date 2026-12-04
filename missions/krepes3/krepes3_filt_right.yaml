@@ -3,7 +3,7 @@ save_root_dir: "~/KREPE3_S3/FILT940"
 focal_length_mm: 50
 pixel_format: "Mono12"
 sensor_bit_depth: "Bpp12"
-startup_exposure: 30
+startup_exposure: 50
 startup_gain: 36
 filter: "FBH940-10"
 monitor_rotation_deg: 180  # valid: 0, 90, 180, 270; 270 = 90° CCW
