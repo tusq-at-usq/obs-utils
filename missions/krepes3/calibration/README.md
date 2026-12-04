@@ -38,11 +38,45 @@ focus, because the total flux in a defocused blob is the same as in a sharp one.
 distance to the filter, the lens front or the sensor. The entrance pupil is the image of the iris seen from
 the front, somewhere inside the lens, and its position is not known well enough to measure to.
 
-- Measure every distance from the **aperture plate to the front face of the filter**, the most convenient
-  datum. Use a tape or a laser rangefinder along the axis, to about ±2 mm.
+- Measure every distance from the **aperture plate to one fixed, repeatable datum on the camera**. Where
+  that datum is does not matter, because its offset from the pupil is fitted; repeatability does matter.
 - Take the sweep at several distances. The analysis fits the offset `delta`, which is how far the pupil
-  sits behind the filter face, from how the signal falls with distance. This matters: a 20 mm error in
-  where the pupil is gives a 2 % error at 2 m.
+  sits behind your datum, from how the signal falls with distance. This matters: a 20 mm error in where
+  the pupil is gives a 2 % error at 2 m.
+
+**Apertures: a large one for the absolute scale, the 700 µm pinhole for the dim end.** `aperture_mm` is the
+diameter in mm, so the pinhole is `a=0.7`.
+
+- **Large aperture (25.4 mm plate, or the open port).** Use it for the absolute distance sweep, and measure
+  its diameter: 0.02 mm on 25.4 mm is 0.16 % in area.
+- **Pinhole.** Its area is about 1300x smaller, which is a 3.1 OD drop with no ND at all and ideal for the
+  flight gains. But 10 µm on 700 µm is already 2.9 % in area, more than the whole distance budget. So
+  levels with an aperture under `absolute_min_aperture_mm` (3 mm) are **relative**, like an ND: the fit
+  measures the pinhole's real area from the settings it shares with the large-aperture levels, and reports
+  an *effective aperture* in µm. On the simulated camera it recovers the diameter to 0.1 %.
+- Type `abs=1` at the prompt only if you have measured the pinhole under a calibrated microscope and want it
+  in the absolute fit.
+- **Don't jump straight from 25.4 mm to the pinhole.** 3.1 OD is more than the 1.4 OD signal window, so
+  no setting could be measured on both sides and the pinhole levels would not tie in. The script's
+  "next level" suggestion keeps at least 5 measured settings in common (`min_bridges`). It offers the swap
+  when it fits, typically once the 25.4 mm aperture is at 4-5 m with about OD 2 of ND: "aperture 0.7 mm at
+  d = ... mm, ND off".
+- With only the pinhole, the low-gain, short-exposure corner of the map is out of reach.
+
+**With a laser distance meter (from the camera to the source):**
+
+1. **Camera end:** put on the lens cap, or a push-on cap over the filter mount. Put the meter's back edge
+   flat against the cap face, with the meter set to measure from its back. Keep that setting all session:
+   switching between back and front reference adds the meter's length to every reading afterwards, which
+   the fit does not absorb.
+   - Do **not** use the filter glass as a datum: the laser passes through or reflects off the coating.
+2. **Source end:** aim along the axis at a small **matte white label stuck on the aperture plate beside the
+   hole**, not covering it. A black plate returns too little light at 4 m. The label's thickness
+   (~0.1 mm) does not matter. A few cm to the side is fine, and a 2° tilt costs about 0.06 %.
+3. Take 2-3 readings, re-seating the cap between them. They should agree to about 1 mm. Enter the mean as
+   `d=`.
+4. **Take the cap off before capturing.** A forgotten cap makes the survey stop with "too dim ... check the
+   lamp and the lens cap".
 - On the simulated camera the fit recovers the offset to about ±2 mm. With only one distance it falls back
   to `pupil_offset_guess_mm`, and the result is then only as good as that guess.
 
@@ -55,15 +89,57 @@ the front, somewhere inside the lens, and its position is not known well enough 
 - *A spread of distances*, so the pupil offset is well determined. Lab distances are fine: no need for tens
   of metres.
 
-**Suggested sweep:** 1.5, 2.0, 2.5, 3.0 and 4.0 m, with no ND and the source on axis. This is the default
-`levels_plan`.
+**Suggested sweep:** 1.5, 3.0, 2.0, 4.0 and 2.5 m, with no ND and the source on axis. This is the default
+`levels_plan`. The order matters:
+
+- **Start close.** The blob is largest there, so if it fits with its background annulus, it fits everywhere.
+- **Not monotonic.** A slow lamp drift during an outward walk would look like a distance trend and bias the
+  pupil fit and the absolute scale.
+- **End far.** The ND levels that reach the flight gains are at 4-5 m anyway.
+- **Finish the session with one no-ND distance repeated** (e.g. `d=2000`). Its fitted transmission against the
+  first visit is a drift check over the whole session.
+
+**How accurately.** These figures come from a Monte Carlo through the analysis's own fit, with 5 distances
+from 1.5 to 4 m and 0.2 % photometry:
+
+| distance error | effect on the absolute scale |
+|---|---|
+| random, ±1 mm per reading | 0.29 % (the floor set by the photometry) |
+| random, ±2 mm | 0.35 % |
+| random, ±5 mm | 0.60 % |
+| random, ±10 mm | 1.1 % |
+| constant offset of the datum, 50 mm | none: the pupil fit absorbs it |
+| scale error of the tape or rangefinder, 0.5 % | 1.0 % (twice the scale error) |
+
+So ±2-5 mm per reading is enough, a constant offset does not matter, and the measuring device should be
+true to about 0.1 %, which a steel tape or a laser meter is. Keep the same datum and measure along the optical axis: a 2°
+misalignment costs only 0.06 %. The aperture diameter matters more than any of this: 0.1 mm on 25.4 mm is
+0.8 % in area.
+
+**Focus: once, at the far end, then never again.** On axis, the flux into the lens depends only on the iris
+and the distance to the pupil, not on the focus. The calibration therefore holds for any focus, including
+whatever focus is set for the next flight. The focus has already moved since the flight (shipping), so:
+
+1. Tape the **iris** ring first. It is the one setting that must match the flight.
+2. Focus once, before the distance sweep, on the source at about **4 m**: the far end, where the dim ND levels
+   for the flight gains run. A compact spot there means a smaller photometry aperture and less background
+   noise, which is where precision is hardest to get. At 1.5 m the spot is larger, but light is plentiful
+   there. Focus to a compact disk (about 60 binned px across for the 25 mm aperture at 4 m); it does not
+   need to be tiny.
+3. Tape the focus ring and do not touch it for the rest of the session.
+
+Refocusing moves the entrance pupil by about f²/x, which is 1.7 mm at 1.5 m. Done once before the sweep,
+the pupil fit absorbs it; refocused between distances, it does not. If the blob is too big at the shortest
+distance, start farther away or use a smaller aperture.
+
+The one difference from flight is that a sharp flight image sits on a few pixels, while the blurred lab
+image averages over many. Pixel-to-pixel response differences, typically under 1 %, therefore add a little
+random error to each flight point. They are not a bias.
 
 ## Set-up checklist
 
-1. **Lens exactly as flown.** The iris (f-number) matters most: tape the iris ring. Leave the focus at the
-   flight setting.
-   - Refocusing is allowed physically, since the flux is independent of focus, but it moves the entrance
-     pupil by a few mm. If you refocus, do it once, before the distance sweep, and never between distances.
+1. **Iris exactly as flown**: tape the iris ring first. Then focus once on the source at about 4 m and tape the
+   focus ring (see "Focus" above). Never refocus between distances.
 2. **Filter as flown**, at the same tilt. Its passband shifts with incidence angle.
 3. **Lamp** at its certificate current and warmed up for at least 30 minutes.
 4. **Aperture plate:**
@@ -89,6 +165,22 @@ From the obs-utils root, on the acquisition PC:
 uv run missions/krepes3/calibration/capture_radcal.py     # edit SETTINGS at the top first
 uv run missions/krepes3/calibration/analyze_radcal.py     # runs automatically at the end too
 ```
+
+**Live progress page.** `calibration_data/<name>/progress.html` opens in your browser at the start
+(`open_page=False` to stop that). It reloads itself and remembers the tab and scroll position; untick
+"auto-refresh" to browse without reloads. While the script waits for you it shows **WAITING FOR YOU**: answer
+in the terminal. It needs no extra packages: images are encoded with numpy and the charts are inline SVG.
+
+| tab | shows |
+|---|---|
+| Live | the source image (0 to full scale, and stretched) with the aperture and background annulus drawn on; per-frame numbers (net, precision so far, peak % FS, background, pixels at 0 or at full scale); a frame-by-frame trace |
+| Map | the exposure x gain grid: measured (number = levels seen at), pending, clipped, saturated, flight settings outlined, the current level's window, the setting being measured |
+| Response | the running gain law and exposure law from a quick joint fit after every capture, and the flight settings' running C |
+| Levels & checks | the black-level check; every level with its fitted transmission against the geometry (OD at 940 nm, vignetting), monitor drift and blocked-port result; the pupil fit with inverse-square residuals; the lamp-monitor traces |
+| Result | `analysis/summary.txt` and `analysis.png` once the analysis has run |
+| Log | the console messages |
+
+The map and fits are rebuilt from the files on disk, so a resumed session shows everything captured before.
 
 **Rehearsal.** Set `fake_camera=True` in `capture_radcal.py` to rehearse the whole session on a simulated
 camera. The tests run it end to end and check that the fit recovers the simulated truth:

@@ -38,14 +38,25 @@ def _load(folder: Path):
     levels = {lv["level_id"]: lv for lv in
               (json.loads(x) for x in (folder / "levels.jsonl").read_text().splitlines() if x.strip())}
     with open(folder / "runs.csv", newline="") as f:
-        runs = list(csv.DictReader(f))
-    for r in runs:
-        r["level_id"] = int(r["level_id"])
-        for k in ("gain_set", "exposure_set_ms", "gain_rb", "exposure_rb_ms", "t_start", "t_end", "net_mean",
-                  "net_sem", "peak_pct", "temperature_c"):
-            r[k] = _f(r[k])
-        r["t_mid"] = 0.5 * (r["t_start"] + r["t_end"])
+        runs = parse_runs(list(csv.DictReader(f)))
     return meta, levels, runs
+
+
+def parse_runs(raw: list[dict]) -> list[dict]:
+    """runs.csv rows (strings) -> numbers; incomplete rows (a write in progress) are skipped."""
+    runs = []
+    for r in raw:
+        try:
+            r = dict(r)
+            r["level_id"] = int(r["level_id"])
+            for k in ("gain_set", "exposure_set_ms", "gain_rb", "exposure_rb_ms", "t_start", "t_end", "net_mean",
+                      "net_sem", "peak_pct", "temperature_c"):
+                r[k] = _f(r.get(k))
+            r["t_mid"] = 0.5 * (r["t_start"] + r["t_end"])
+            runs.append(r)
+        except (TypeError, ValueError, KeyError):
+            continue
+    return runs
 
 
 def _drift(runs, levels):
@@ -193,12 +204,35 @@ def _separable(table, ref_exposure):
 
 
 def analyse(folder, out: str | Path | None = None, *, floor: float = 0.002, delta_fixed_mm: float | None = None,
-            cert_unc_pct: float = 2.0, aperture_diam_unc_mm: float = 0.02, distance_unc_mm: float = 2.0,
+            cert_unc_pct: float = 2.0, aperture_diam_unc_mm: float | dict = 0.02, distance_unc_mm: float = 2.0,
+            aperture_measured_mm: dict | None = None, absolute_apertures_mm=None,
             outlier_sigma: float = 5.0, plots: bool = True) -> dict:
+    """aperture_measured_mm: {diameter entered at capture: measured diameter}, e.g. {0.7: 0.7031} from a
+    microscope; applied to those levels without recapturing.
+    absolute_apertures_mm: None = the absolute flags recorded at capture; or the (entered) diameters whose no-ND,
+    on-axis levels set the absolute scale, e.g. [50.8, 0.7] to add a measured pinhole to the port.
+    aperture_diam_unc_mm: one value, or {entered diameter: uncertainty}."""
     folder = Path(folder)
     out = Path(out) if out else folder / "analysis"
     out.mkdir(parents=True, exist_ok=True)
     meta, levels, runs = _load(folder)
+
+    def match(a, table):
+        return next((k for k in table if abs(float(k) - a) < 1e-6), None) if table else None
+
+    for lv in levels.values():
+        lv["aperture_entered_mm"] = a0 = lv["aperture_mm"]
+        k = match(a0, aperture_measured_mm)
+        if k is not None:
+            lv["aperture_mm"] = float(aperture_measured_mm[k])
+        if absolute_apertures_mm is not None:
+            lv["absolute"] = (not lv["nd"]) and lv["pos"] == "centre" and match(a0, absolute_apertures_mm) is not None
+
+    def diam_unc(lv):
+        if isinstance(aperture_diam_unc_mm, dict):
+            k = match(lv["aperture_entered_mm"], aperture_diam_unc_mm)
+            return float(aperture_diam_unc_mm[k]) if k is not None else 0.02
+        return float(aperture_diam_unc_mm)
     s = meta["settings"]
     band = meta["band"]
     L_band = band["L_band"]
@@ -299,11 +333,13 @@ def analyse(folder, out: str | Path | None = None, *, floor: float = 0.002, delt
 
     # ------------------------------------------------------------------ uncertainty
     lamp_model_pct = 100 * abs(band["L_band"] / band["L_centre_interp"] - 1)
-    ap_mm = np.array([lv["aperture_mm"] for lv in abs_levels])
+    # aperture area: each absolute aperture's 2 x diameter uncertainty, combined like independent estimates
+    area = {lv["aperture_entered_mm"]: 2 * diam_unc(lv) / lv["aperture_mm"] for lv in abs_levels}
     syst = {
         "lamp certificate (input, k=1; 2011 certificate, age not included)": cert_unc_pct / 100,
         "lamp model vs certificate interpolation at the band": lamp_model_pct / 100,
-        "aperture area (2 x diameter uncertainty)": float(np.mean(2 * aperture_diam_unc_mm / ap_mm)),
+        "aperture area (2 x diameter uncertainty)": float(1 / np.sqrt(sum(1 / u**2 for u in area.values()))),
+        "port radiance uniformity (the certificate is the port's radiance; assumed)": 0.01,
     }
     sys_rel = float(np.sqrt(sum(v**2 for v in syst.values())))
     say("systematic uncertainty (k=1): " + "; ".join(f"{k} {100 * v:.2f} %" for k, v in syst.items())
@@ -359,6 +395,9 @@ def analyse(folder, out: str | Path | None = None, *, floor: float = 0.002, delt
                             drift_pct=d.get("drift_pct"), monitor_scatter_pct=d.get("scatter_pct"),
                             n_runs=sum(1 for r in rows if r["level_id"] == lid), n_bridges=bridges[lid]))
         extra = f"OD fitted {od:.3f} vs nominal {lv['nd_od_nominal']:.2f}" if lv["nd"] else ""
+        if not lv["nd"] and lv["pos"] == "centre" and not lv.get("absolute"):  # a pinhole: its area is measured
+            extra = f"effective aperture {lv['aperture_mm'] * np.sqrt(T) * 1000:.1f} um (used {lv['aperture_mm'] * 1000:.1f} um)"
+            lv_rows[-1]["aperture_eff_mm"] = float(lv["aperture_mm"] * np.sqrt(T))
         say(f"   L{lid:03d} {lv['distance_mm']:7.0f} mm a={lv['aperture_mm']:6.2f} nd={lv['nd'] or '-':8s} "
             f"{lv['pos']:8s} T={T:.4f} {extra}  drift {d.get('drift_pct', np.nan):+.2f} % "
             f"{'(corrected)' if d.get('applied') else '(not significant)'}  "
@@ -389,7 +428,7 @@ def analyse(folder, out: str | Path | None = None, *, floor: float = 0.002, delt
         w.writeheader()
         w.writerows({k: v for k, v in r.items() if k != "peak_pct_range"} for r in table)
     with open(out / "levels_table.csv", "w", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=list(lv_rows[0]))
+        w = csv.DictWriter(f, fieldnames=list(dict.fromkeys(k for r in lv_rows for k in r)))
         w.writeheader()
         w.writerows(lv_rows)
     if outliers:

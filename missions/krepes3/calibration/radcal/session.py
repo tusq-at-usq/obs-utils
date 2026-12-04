@@ -81,6 +81,8 @@ class Settings:
     nd_filters: list = field(default_factory=lambda: [0.1, 0.2, 0.3, 0.4, 0.6, 1.0, 2.0, 3.0, 4.0])
     distance_range_mm: tuple = (800.0, 5000.0)
     pupil_offset_guess_mm: float = 40.0
+    absolute_min_aperture_mm: float = 3.0  # smaller apertures (pinholes) are relative unless the level says abs=1
+    min_bridges: int = 5  # the suggested next level keeps at least this many measured settings in its window
     levels_plan: list = field(default_factory=list)
 
     # --- modes --------------------------------------------------------------------------------------
@@ -88,6 +90,8 @@ class Settings:
     fake_truth: dict = field(default_factory=dict)
     scripted_inputs: list | None = None  # answers to the prompts, for unattended rehearsals and tests
     run_analysis: bool = True
+    progress_page: bool = True  # calibration_data/<name>/progress.html, rewritten as the session runs
+    open_page: bool = True  # open it in the browser at the start
 
 
 # ------------------------------------------------------------------------------------------------------
@@ -187,21 +191,34 @@ class Session:
         self.bandL = band_radiance(self.lamp, self.band)
         self.cam = camera
         self.log_path = self.folder / "session_log.txt"
+        self.page = None  # the live progress page (radcal.progress.Progress), created in run()
+        self._ap = None
 
     # ------------------------------------------------------------------ io
     def log(self, msg: str = "") -> None:
         print(msg, flush=True)
         with open(self.log_path, "a", encoding="utf-8") as f:
             f.write(msg + "\n")
+        if self.page is not None:
+            self.page.log(msg)
+            self.page.write()
 
     def ask(self, prompt: str) -> str:
+        if self.page is not None:
+            first = next((ln.strip() for ln in prompt.splitlines() if ln.strip()), prompt)
+            self.page.set(**{"WAITING FOR YOU": first.rstrip(": ") + " (answer in the terminal)"})
+            self.page.write(force=True)
         if self._answers is not None:
             ans = self._answers.pop(0) if self._answers else "q"
             self.log(f"{prompt}{ans}   (scripted)")
-            return ans
-        ans = input(prompt).strip()
-        with open(self.log_path, "a", encoding="utf-8") as f:
-            f.write(f"{prompt}{ans}\n")
+        else:
+            ans = input(prompt).strip()
+            with open(self.log_path, "a", encoding="utf-8") as f:
+                f.write(f"{prompt}{ans}\n")
+        if self.page is not None:
+            self.page.set(**{"WAITING FOR YOU": None})
+            self.page.log(f"> {ans}")
+            self.page.write(force=True)
         return ans
 
     # ------------------------------------------------------------------ camera helpers
@@ -231,14 +248,18 @@ class Session:
             text, note = text.split("note=", 1)
             lv["note"] = note.strip()
         alias = {"d": "distance_mm", "distance": "distance_mm", "a": "aperture_mm", "aperture": "aperture_mm",
-                 "nd": "nd", "pos": "pos", "position": "pos"}
+                 "nd": "nd", "pos": "pos", "position": "pos", "abs": "abs"}
         for tok in text.split():
             if "=" not in tok:
                 raise ValueError(f"expected key=value, got {tok!r}")
             k, v = tok.split("=", 1)
             k = alias.get(k.lower())
             if k is None:
-                raise ValueError(f"unknown key in {tok!r}: use d=, a=, nd=, pos=, note=")
+                raise ValueError(f"unknown key in {tok!r}: use d=, a=, nd=, pos=, abs=, note=")
+            if k == "abs":
+                if v.lower() not in ("0", "1", "yes", "no", "true", "false"):
+                    raise ValueError("abs= takes 1 (sets the absolute scale) or 0 (relative only)")
+                v = v.lower() in ("1", "yes", "true")
             lv[k] = v
         lv["distance_mm"] = float(lv["distance_mm"])
         lv["aperture_mm"] = float(lv["aperture_mm"])
@@ -274,6 +295,11 @@ class Session:
             _, _, imgs = self.grab_at(g, t, 1)
             pk, nsat = ph.peak_of_frame(imgs[0], fs)
             frac = pk / fs
+            if self.page is not None:
+                self.page.show_frame(imgs[0], info={"phase": "survey (whole frame)", "gain dB": f"{g:.2f}",
+                                                    "exposure ms": f"{t:.4g}", "source peak": f"{100 * frac:.1f} % FS",
+                                                    "pixels at full scale": nsat})
+                self.page.write()
             if nsat > 20 or frac > hi:
                 if t <= tmin * 1.001 and g <= self.grid_gains[0]:
                     return None, "saturated at the shortest exposure and lowest gain: add attenuation (ND, smaller aperture or farther)"
@@ -307,6 +333,8 @@ class Session:
         y0, y1, x0, x1 = box
         frames, rows, acc = [], [], None
         i = 0
+        if self.page is not None:
+            self.page.measuring = key(g, t)
         while True:
             if i >= s.frames:
                 net = np.array([p.net for p in frames])
@@ -322,6 +350,16 @@ class Session:
                              peak=f"{p.peak:.2f}", raw_max=f"{p.raw_max:.0f}", n_sat=p.n_sat))
             acc = crop.astype(np.float64) if acc is None else acc + crop
             i += 1
+            if self.page is not None:
+                nets = [q.net for q in frames]
+                sem = np.std(nets, ddof=1) / np.sqrt(len(nets)) / abs(np.mean(nets)) if len(nets) > 1 and np.mean(nets) else np.nan
+                self.page.show_frame(img, self._ap, box, trace=nets, info={
+                    "run": f"R{run_id:05d} {kind} (level {level['level_id']})", "gain dB": f"{g:.3f} (read back {g_rb:.3f})",
+                    "exposure ms": f"{t:.4f} (read back {t_rb:.4f})", "frame": f"{i} (min {s.frames}, max {s.max_frames})",
+                    "net (DN)": f"{p.net:.1f}", "mean net precision": f"{100 * sem:.2f} % (target {100 * s.target_rel_sem:.2f} %)",
+                    "peak": f"{100 * p.peak / fs:.1f} % FS", "background": f"{p.bg_mean:.1f} DN, noise {p.bg_std:.1f} DN",
+                    "background pixels at 0": f"{100 * p.bg_zero_frac:.2f} %", "aperture pixels at full scale": p.n_sat})
+                self.page.write()
         net = np.array([p.net for p in frames])
         peak = float(np.mean([p.peak for p in frames]))
         n_sat = max(p.n_sat for p in frames)
@@ -347,6 +385,9 @@ class Session:
             bg_zero_frac=f"{zero:.5f}", n_ap=frames[0].n_ap, temperature_c=f"{self.cam.temperature():.2f}", status=status,
         )
         self.store.add_run(run, rows)
+        if self.page is not None:
+            self.page.measuring = None
+            self.page.run_done()
         return run
 
     # ------------------------------------------------------------------ the level
@@ -366,6 +407,13 @@ class Session:
             return None
         box = ap.crop_box(mean_img.shape)
         masks = ap.masks(box)
+        self._ap = ap
+        if self.page is not None:
+            self.page.set(phase=f"capturing level {level['level_id']}")
+            self.page.show_frame(mean_img, ap, box, info={"phase": "source located", "centre": f"{ap.cx:.1f}, {ap.cy:.1f}",
+                                                         "aperture radius px": f"{ap.r_ap:.1f}",
+                                                         "annulus px": f"{ap.r_in:.1f} - {ap.r_out:.1f}"})
+            self.page.write(force=True)
         np.save(self.folder / "crops" / f"L{level['level_id']:03d}_survey_full.npy", mean_img.astype(np.float32))
         y0, y1, x0, x1 = box
         p = ph.measure(mean_img[y0:y1, x0:x1], *masks, fs)
@@ -394,6 +442,8 @@ class Session:
         order = [valid[i] for i in self.rng.permutation(len(valid)) if valid[i] != monitor]
         level["monitor"] = list(monitor)
         self.store.update_level(level)
+        if self.page is not None:
+            self.page.level_valid = {key(*st) for st in valid}
         n_flight = sum(1 for st in valid if st in self.flight_keys)
         self.log(f"  {len(valid)} settings in the {lo:g}-{hi:g} % window here ({n_flight} flight settings); "
                  f"monitor G{monitor[0]:g} dB / {monitor[1]:g} ms")
@@ -444,6 +494,9 @@ class Session:
                     self.cam.scene["blocked"] = False
                 self.log("  -> uncap the port before the next level")
         level["pred_rate"] = rate * float(np.median(corr))
+        if self.page is not None:
+            self.page.level_valid = set()
+            self.page.set(phase=f"level {level['level_id']} done")
         return level
 
     # ------------------------------------------------------------------ what next
@@ -455,29 +508,68 @@ class Session:
         flight_left = [st for st in remaining if st in self.flight_keys]
         self.log(f"\n  coverage: {len(self.grid) - len(remaining)}/{len(self.grid)} settings measured; "
                  f"flight settings left: {len(flight_left)}/{len(self.flight_keys)}")
-        if not remaining or "pred_rate" not in level:
+        if not remaining or (not flight_left and len(remaining) <= max(2, 0.02 * len(self.grid))):
+            # done (a corner setting or two may be out of the source's reach: not worth more levels)
+            if remaining:
+                self.log("  not reached (left out): " + ", ".join(f"{g:g} dB / {t:g} ms" for g, t in remaining))
+            # finish with a repeat of a no-ND open-port distance (whole-session drift check), then q
+            levels = self.store.levels()
+            last = levels[-1] if levels else level
+            dimmed = any(lv.get("nd") or not lv.get("absolute") for lv in levels[:-1])
+            if last.get("absolute") and dimmed:
+                msg = "SESSION COMPLETE: every reachable setting is measured and the final drift check is done. Press q."
+                self.log("\n  " + msg)
+                if self.page is not None:
+                    self.page.set(**{"next level": msg})
+                return None
+            sweep = [lv["distance_mm"] for lv in levels if lv.get("absolute")]
+            d_rep = 2000.0 if 2000.0 in sweep else (float(np.median(sweep)) if sweep else 2000.0)
+            msg = (f"All reachable settings are measured. LAST STEP: back to the open port, no ND, d = {d_rep:g} mm "
+                   "(a repeat of an earlier level: the whole-session drift check), then q.")
+            self.log("\n  " + msg)
+            if self.page is not None:
+                self.page.set(**{"next level": msg})
+            return dict(distance_mm=d_rep, aperture_mm=s.apertures_mm[0], nd="", pos="centre")
+        if "pred_rate" not in level:
             return None
         lo, hi = s.window_pct
         pred = np.array([100 * level["pred_rate"] * st[1] * 10 ** (st[0] / 20) / fs for st in remaining])
-        cands = pred / s.target_pct
-        best_F, best_n = 1.0, -1
-        for F in np.unique(np.round(np.log10(cands), 2)):
-            n = int(((pred / 10**F >= lo) & (pred / 10**F <= hi)).sum())
-            if n > best_n or (n == best_n and abs(F) < abs(np.log10(best_F))):
-                best_F, best_n = 10**F, n
-        F = best_F
+        # settings already measured (at any level) that this level reads well: candidates for bridges
+        done = [st for st in self.grid if self.counts.get(key(*st))]
+        pb = np.array([100 * level["pred_rate"] * st[1] * 10 ** (st[0] / 20) / fs for st in done])
+        lc = np.log10(pred / s.target_pct)
+        best = None  # (enough bridges, n missing covered, -|logF|, logF, bridges)
+        for f in np.arange(np.floor(lc.min() * 20) / 20, lc.max() + 0.05, 0.05):
+            n = int(((pred / 10**f >= lo) & (pred / 10**f <= hi)).sum())
+            # a bridge must sit comfortably inside the window at BOTH levels (the prediction is not exact)
+            nb = int(((pb / 10**f >= 1.5 * lo) & (pb / 10**f <= hi / 1.25)).sum())
+            cand = (nb >= s.min_bridges, n if nb >= s.min_bridges else nb, -abs(f), f, nb)
+            if n > 0 and (best is None or cand[:3] > best[:3]):
+                best = cand
+        if best is None:
+            return None
+        F, best_n, n_bridge = 10 ** best[3], int(((pred / 10 ** best[3] >= lo) & (pred / 10 ** best[3] <= hi)).sum()), best[4]
         word = "dimmer" if F > 1 else "brighter"
-        self.log(f"  next: {best_n} of the {len(remaining)} missing settings fit one level {F if F > 1 else 1 / F:.3g}x {word} "
-                 f"(OD {np.log10(F):+.2f})")
+        self.log(f"  next: one level {F if F > 1 else 1 / F:.3g}x {word} (OD {np.log10(F):+.2f}) covers {best_n} of the "
+                 f"{len(remaining)} missing settings and keeps {n_bridge} measured ones in common"
+                 + ("" if n_bridge >= s.min_bridges else
+                    f"  (fewer than {s.min_bridges}: go in smaller steps or the levels will not tie together)"))
         x = level["distance_mm"] + s.pupil_offset_guess_mm
         new_d = np.sqrt(F) * x - s.pupil_offset_guess_mm
         opts = []
         if s.distance_range_mm[0] <= new_d <= s.distance_range_mm[1]:
             opts.append(f"move to d = {new_d:.0f} mm")
-        new_a = level["aperture_mm"] / np.sqrt(F)
-        near = min(s.apertures_mm, key=lambda a: abs(np.log(a / new_a))) if s.apertures_mm else None
-        if near and abs(np.log(near / new_a)) < np.log(1.6) and near != level["aperture_mm"]:
-            opts.append(f"aperture {near:g} mm (wants {new_a:.2f})")
+        od_cur = level.get("nd_od_nominal", 0.0)
+        for a2 in s.apertures_mm:  # another aperture, at the distance that gives the same step
+            if a2 == level["aperture_mm"]:
+                continue
+            # E ~ a^2 10^-OD / x^2: keep the ND, or take it off (nominal OD: approximate, the fit measures it)
+            for keep_nd in ((True, False) if od_cur > 0 else (True,)):
+                gain = 1.0 if keep_nd else 10**od_cur
+                d2 = x * (a2 / level["aperture_mm"]) * np.sqrt(F * gain) - s.pupil_offset_guess_mm
+                if s.distance_range_mm[0] <= d2 <= s.distance_range_mm[1]:
+                    what = "same ND" if keep_nd or not od_cur else "ND off (approx.: nominal OD)"
+                    opts.append(f"aperture {a2:g} mm at d = {d2:.0f} mm, {what}")
         od_now = level.get("nd_od_nominal", 0.0)
         od_want = od_now + np.log10(F)
         if od_want > 0.05:
@@ -485,6 +577,10 @@ class Session:
         elif od_now > 0:
             opts.append("remove the ND")
         self.log("  options: " + ("; ".join(opts) if opts else "none in range: change two things at once"))
+        if self.page is not None:
+            self.page.set(**{"next level": f"{best_n} missing settings fit a level {F if F > 1 else 1 / F:.3g}x {word} "
+                                           f"({n_bridge} shared with earlier levels): "
+                                           + ("; ".join(opts) if opts else "change two things at once")})
         if remaining and F < 1 and not opts:
             self.log("  the missing settings may simply be too dark for this source (lowest gain x shortest exposures)")
         return dict(level, distance_mm=round(float(np.clip(new_d, *s.distance_range_mm)), 0))
@@ -521,7 +617,22 @@ class Session:
             self.grid = build_grid(s, cam.gain_range, cam.exposure_range_ms)
             self.grid_gains = sorted({g for g, _ in self.grid})
             self.flight_keys = {(round(float(g), 4), round(float(e), 4)) for g, e in s.flight_settings}
+            if s.progress_page:
+                from .progress import Progress
+
+                self.page = Progress(self.folder, self.store, self.grid, self.flight_keys, fs, self.bandL.L_band,
+                                     f"KREPES3 filtered camera: radiometric calibration ({s.name})", key,
+                                     s.pupil_offset_guess_mm)
+                self.page.set(camera=cam.name, phase="black-level check")
+                self.page.write(force=True)
+                if s.open_page and self._answers is None:
+                    import webbrowser
+
+                    webbrowser.open(self.page.path.resolve().as_uri())
+                    print(f"progress page: {self.page.path}")
             black = self.black_level_check()
+            if self.page is not None:
+                self.page.black = black
             meta = dict(settings=asdict(s), camera=cam.info(), full_scale=fs, grid=self.grid, black_level_check=black,
                         lamp=dict(T=self.lamp.temperature_k, rms_pct=self.lamp.rms_pct, certificate=self.lamp.certificate.path),
                         band=asdict(self.bandL), filter=self.band.description, started=time.strftime("%Y-%m-%d %H:%M:%S"))
@@ -548,8 +659,10 @@ class Session:
             if levels:
                 self.log(f"resuming: {len(levels)} levels and {len(self.counts)} settings already measured")
             self.log("Checklist: lamp on at its certificate current and warmed up (>= 30 min); room lights off;\n"
-                     "  lens focus and iris taped as flown; distance measured from the aperture plate to the FRONT\n"
-                     "  FACE OF THE FILTER (the analysis fits where the entrance pupil is). Ctrl+C ends a level early.")
+                     "  iris taped as flown; focused ONCE on the source at ~4 m, focus taped, never touched again;\n"
+                     "  distance: laser meter's back edge on the lens-cap face -> white label beside the hole, mean of\n"
+                     "  2-3 readings, same meter setting all session (the pupil offset is fitted); LENS CAP OFF before\n"
+                     "  capturing. Ctrl+C ends a level early.")
 
             default = levels[-1] if levels else dict(distance_mm=1500.0, aperture_mm=s.apertures_mm[0], nd="", pos="centre")
             for k in ("level_id", "aperture", "monitor", "t_start", "t_end"):
@@ -561,7 +674,9 @@ class Session:
                     default = {**default, **s.levels_plan[plan_idx]}
                 prompt = (f"\nLevel {len(levels) + 1}: set up the source and enter it "
                           f"[{self.describe(self.parse_level('', default))}]\n"
-                          "  (Enter = as shown; or e.g. 'd=2000 a=10 nd=1.0+0.3 pos=centre note=...'; q = finish): ")
+                          "  1. place the source (mark the floor), on axis;  2. lens cap ON, laser distance (2-3 readings);\n"
+                          "  3. LENS CAP OFF, port uncapped, ND / pinhole as entered;  4. enter it:\n"
+                          "  (Enter = as shown; or e.g. 'd=2000 a=0.7 nd=1.0+0.3 pos=centre note=...'; q = finish): ")
                 try:
                     ans = self.ask(prompt)
                 except (KeyboardInterrupt, EOFError):
@@ -574,12 +689,18 @@ class Session:
                     self.log(f"  {exc}")
                     continue
                 lv["level_id"] = 1 + max((x["level_id"] for x in levels), default=0)
-                lv["absolute"] = (not lv["nd"]) and lv["pos"] == "centre"
+                # absolute = sets the absolute scale: no ND, on axis, and an aperture whose area is known well
+                # (a small pinhole's area is uncertain by several %: by default it is fitted, like an ND)
+                big = lv["aperture_mm"] >= s.absolute_min_aperture_mm
+                lv["absolute"] = (not lv["nd"]) and lv["pos"] == "centre" and bool(lv.pop("abs", big))
                 self.store.add_level(lv)
                 if hasattr(cam, "scene"):
                     cam.scene.update(distance_mm=lv["distance_mm"], aperture_mm=lv["aperture_mm"],
                                      nd_od=lv["nd_od_nominal"], pos=lv["pos"])
                 self.log(f"--- level {lv['level_id']}: {self.describe(lv)}")
+                if self.page is not None:
+                    self.page.set(level=f"{lv['level_id']}: {self.describe(lv)}" + (" (absolute)" if lv["absolute"] else ""),
+                                  phase=f"survey, level {lv['level_id']}", **{"next level": None})
                 done = self.run_level(lv, fs)
                 levels = self.store.levels()
                 n_new += 1
@@ -589,15 +710,26 @@ class Session:
                     if sug is not None and plan_idx + 1 >= len(s.levels_plan):
                         default = {k: v for k, v in sug.items() if k in ("distance_mm", "aperture_mm", "nd", "pos")}
 
+        if self.page is not None:
+            self.page.set(phase="session ended", level=None)
         self.log(f"\nsession ended: {len(levels)} levels, {len(self.counts)} settings measured. "
                  f"Data in {self.folder}")
         return 0
 
 
 def run(s: Settings, camera=None) -> int:
-    rc = Session(s, camera).run()
+    sess = Session(s, camera)
+    rc = sess.run()
     if s.run_analysis:
         from .fit import analyse
 
-        analyse(HERE / s.data_root / s.name)
+        try:
+            analyse(HERE / s.data_root / s.name)
+            msg = "analysis written: see the Result tab"
+        except Exception as exc:
+            msg = f"analysis failed: {exc}"
+            print(msg)
+        if sess.page is not None:
+            sess.page.set(phase=msg)
+            sess.page.write(force=True)
     return rc

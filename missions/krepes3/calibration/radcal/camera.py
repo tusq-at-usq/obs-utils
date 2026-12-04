@@ -132,6 +132,7 @@ class FakeCamera:
         self.truth = dict(
             resp=1.1e9, delta_mm=38.0, t0_ms=0.012, nd_factor=0.88, vignette=0.95, drift_per_hour=-0.004,
             black=10.0, read_noise=2.0, dn_per_e=0.25, gain_ripple=0.03,
+            pinhole_diam_factor=1.02,  # apertures < 3 mm: real diameter / entered diameter
         )
         self.truth.update(truth)
         self.gain_range = (0.0, 48.0)
@@ -160,7 +161,8 @@ class FakeCamera:
 
     def irradiance(self) -> float:
         s, tr = self.scene, self.truth
-        E = self.L_band * float(disk_factor(s["aperture_mm"], s["distance_mm"] + tr["delta_mm"]))
+        a = s["aperture_mm"] * (tr["pinhole_diam_factor"] if s["aperture_mm"] < 3 else 1.0)
+        E = self.L_band * float(disk_factor(a, s["distance_mm"] + tr["delta_mm"]))
         E *= 10 ** (-tr["nd_factor"] * s["nd_od"])
         if s["pos"] != "centre":
             E *= tr["vignette"]

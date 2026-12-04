@@ -47,7 +47,9 @@ def test_photometry_recovers_flux():
 def fake_session(tmp_path_factory):
     root = tmp_path_factory.mktemp("radcal")
     levels = ["", "d=1500", "d=2000", "d=3000", "d=4000",           # absolute sweep
-              "d=4000 nd=1", "nd=2", "nd=3", "nd=4", "nd=4+1",       # down to the high gains
+              "d=4000 nd=1", "d=5000 nd=2", "nd=3",                  # open port + ND, towards the high gains
+              "d=1500 a=0.7 nd=", "d=3000",                          # the pinhole (relative: its area is fitted)
+              "d=5000 a=50.8 nd=4", "nd=4+1",
               "d=2000 nd= pos=corner"]                               # one off-axis level
     answers = []
     for lv in levels:
@@ -57,7 +59,8 @@ def fake_session(tmp_path_factory):
     s = Settings(
         name="fake", data_root=str(root), fake_camera=True, scripted_inputs=answers, run_analysis=False,
         gain_step_db=6.0, dense_gain_step_db=3.0, exposures_per_decade=2, exposure_max_ms=300.0, frames=4,
-        discard=0, levels_plan=[dict(distance_mm=1000, aperture_mm=25.4, nd="", pos="centre")],
+        discard=0, levels_plan=[dict(distance_mm=1000, aperture_mm=50.8, nd="", pos="centre")],
+        apertures_mm=[50.8, 0.7],
         # black level high enough for the flight gains, but the 48 dB noise (~125 DN) still reaches 0
         fake_truth=dict(black=150.0),
     )
@@ -94,6 +97,27 @@ def test_fake_session_end_to_end(fake_session):
     lv = {x["level_id"]: x for x in prod["levels"]}
     nd = [x for x in lv.values() if x["nd"] == "1"]
     assert nd and abs(nd[0]["od_fitted"] - 0.88) < 0.02
+    # the pinhole levels are not absolute, and the fit measures their real diameter (fake: 2 % over the label)
+    pin = [x for x in lv.values() if x["aperture_mm"] == 0.7]
+    assert len(pin) == 2 and not any(x["absolute"] for x in pin)
+    for x in pin:
+        assert abs(x["aperture_eff_mm"] / (0.7 * 1.02) - 1) < 0.01, x
+    assert prod["absolute"]["levels"] == [1, 2, 3, 4, 5]
+
+
+def test_reanalysis_with_measured_pinhole(fake_session, tmp_path):
+    """A microscope diameter applied afterwards, and the pinhole added to the absolute scale: no recapture.
+    (50.8 mm is a made-up port size for the simulation, not the real sphere.)"""
+    prod = analyse(fake_session, tmp_path, plots=False, aperture_measured_mm={0.7: 0.714},
+                   aperture_diam_unc_mm={0.7: 0.002}, absolute_apertures_mm=[50.8, 0.7])
+    lv = {x["level_id"]: x for x in prod["levels"]}
+    pin = [x for x in lv.values() if x["aperture_mm"] == 0.714]
+    assert len(pin) == 2 and all(x["absolute"] for x in pin)
+    assert all(abs(x["transmission"] - 1) < 0.01 for x in pin)  # pinhole and port agree
+    assert len(prod["absolute"]["levels"]) == 7
+    truth = 1.1e12 * (49.997347 + 0.012) / 49.997347 * 10 ** (36 / 20) * (1 + 0.03 * np.tanh(0.6))
+    f36 = [f for f in prod["flight_settings"] if f["gain_db"] == 36.0][0]
+    assert abs(f36["C"] / truth - 1) < 0.02
     corner = [x for x in lv.values() if x["pos"] == "corner"]
     assert corner and abs(corner[0]["transmission"] - 0.95) < 0.01
     # 48 dB: the black level clips the noise -> those runs are flagged and not in the product

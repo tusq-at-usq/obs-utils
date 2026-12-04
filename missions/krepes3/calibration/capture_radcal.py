@@ -10,6 +10,7 @@ Each *level* is one source set-up (distance, aperture, ND, field position). The 
 surveys, captures every grid setting that reads inside the window there, re-measures a monitor setting for
 lamp drift, optionally asks you to cap the port for a background check, and says what to change next.
 Ctrl+C ends a level early (its data are kept); 'q' at the prompt ends the session; rerun to resume.
+Progress page: calibration_data/<name>/progress.html (opens in the browser).
 The analysis runs at the end (or: uv run missions/krepes3/calibration/analyze_radcal.py).
 """
 
@@ -19,6 +20,11 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from radcal.session import Settings, run  # noqa: E402
+
+# The open sphere port is the large aperture that sets the absolute scale. MEASURE its inner diameter at the
+# narrowest opening (calipers; 0.05 mm on 50 mm = 0.2 % in area) and enter it here.
+PORT_DIAMETER_MM = None
+PINHOLE_DIAMETER_MM = 0.7  # Thorlabs precision pinhole (nominal; a microscope value can be applied at analysis time)
 
 SETTINGS = Settings(
     name="radcal_2026-12",                    # folder under calibration/calibration_data/; same name = resume
@@ -47,21 +53,26 @@ SETTINGS = Settings(
     # --- the source
     certificate="lookups/LabSphere_CSTM_LR_2Z_4.txt",   # sphere radiance certificate (2011)
     filter_csv=None,                           # measured FBH940-10 curve (nm, %T) if you have it; None = nominal
-    apertures_mm=[25.4],                       # aperture plates you have (MEASURE the one you use)
+    # Aperture DIAMETERS (mm): the open port sets the absolute scale. The pinhole is below absolute_min_aperture_mm
+    # (3 mm), so its levels are relative, like an ND: its real area is fitted from shared settings (reported as
+    # 'effective aperture'). A microscope diameter can be applied later in analyze_radcal.py, no recapture needed.
+    apertures_mm=[PORT_DIAMETER_MM or 0.0, PINHOLE_DIAMETER_MM],
     nd_filters=[0.1, 0.2, 0.3, 0.4, 0.6, 1.0, 2.0, 3.0, 4.0],
-    distance_range_mm=(800.0, 5000.0),         # what the lab allows (aperture plate -> filter front face)
+    distance_range_mm=(800.0, 5000.0),         # what the lab allows (aperture plate -> camera datum)
     pupil_offset_guess_mm=40.0,                # only used for suggestions / if a single distance is measured
 
     # Planned first levels (prompted one by one; Enter accepts, or type changes). The distance sweep with no ND
     # gives the absolute scale and the pupil position; after it the script suggests what to change.
-    # Distances: aperture plate -> FRONT FACE OF THE FILTER. With a 25 mm aperture at infinity focus, 1.5 m+ keeps
-    # the blob and its background annulus inside the frame; go closer only with a smaller aperture.
+    # Distances: laser meter's back edge on the lens-cap face (the camera datum) -> white label on the sphere face
+    # beside the port (for pinhole levels: on the pinhole plate beside the hole). The datum's offset from the entrance
+    # pupil is fitted. Same meter reference setting all session; cap OFF to capture.
+    # A 2" port at 1.5 m still fits the frame (focus at ~4 m); for a bigger port start at ~2.5 m.
+    # Order: start close (the largest blob: check it fits), then NOT monotonic, so a slow lamp drift cannot mimic
+    # the distance trend (and bias the pupil fit); end far, where the ND levels for the flight gains happen anyway.
+    # Finish the whole session by repeating one no-ND distance (e.g. d=2000): a whole-session drift check.
     levels_plan=[
-        dict(distance_mm=1500, aperture_mm=25.4, nd="", pos="centre"),
-        dict(distance_mm=2000, aperture_mm=25.4, nd="", pos="centre"),
-        dict(distance_mm=2500, aperture_mm=25.4, nd="", pos="centre"),
-        dict(distance_mm=3000, aperture_mm=25.4, nd="", pos="centre"),
-        dict(distance_mm=4000, aperture_mm=25.4, nd="", pos="centre"),
+        dict(distance_mm=d, aperture_mm=PORT_DIAMETER_MM or 0.0, nd="", pos="centre")
+        for d in (1500, 3000, 2000, 4000, 2500)
     ],
 
     # --- rehearsal without the camera
@@ -69,4 +80,12 @@ SETTINGS = Settings(
 )
 
 if __name__ == "__main__":
+    if not PORT_DIAMETER_MM and not SETTINGS.fake_camera:
+        raise SystemExit("Set PORT_DIAMETER_MM at the top of capture_radcal.py: the MEASURED inner diameter of the "
+                         "sphere port (it sets the absolute scale).")
+    if not PORT_DIAMETER_MM:  # fake-camera rehearsal only: a MADE-UP port size, not your sphere's
+        SIMULATED_PORT_MM = 50.8
+        SETTINGS.apertures_mm[0] = SIMULATED_PORT_MM
+        for lv in SETTINGS.levels_plan:
+            lv["aperture_mm"] = SIMULATED_PORT_MM
     raise SystemExit(run(SETTINGS))
