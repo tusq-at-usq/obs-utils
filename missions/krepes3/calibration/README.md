@@ -192,18 +192,18 @@ camera. The tests run it end to end and check that the fit recovers the simulate
    reaches 0 DN, the black level is clipping it and the background mean is biased. Those settings are
    marked `clipped` and left out. **Check the flight frames for the same pile-up at 0:** if they have it,
    their photometry is biased whatever this calibration says.
-2. **The levels.** For each level a window opens with the suggested set-up and the options to reach it.
-   - Tick the checklist.
+2. **The levels.** For each level a window opens.
+   - Tick the three-item checklist: distance read with the lens cap on; lens cap off and port uncapped;
+     aperture and ND in place.
    - Enter 2-3 laser readings. It shows the mean, and warns if they spread more than 3 mm.
-   - Pick the aperture from the list and tick the ND filters in the beam.
+   - Pick the aperture from the list and tick the ND filters in the beam. Both are pre-set to the previous
+     level's, which is what is still on the bench.
    - Choose the field position and add a note if you want one.
 
-   There is no allowed distance range: use whatever the room allows. The window compares the set-up's
-   expected brightness with the suggestion and warns if it is off by more than 30 %. That catches a
-   mistyped distance or a forgotten filter, and you can still start if the change was intended.
-   "Start level" stays disabled until everything is ticked and entered. Set `input_mode="terminal"` for
-   typed prompts instead (`d=2000 a=0.7 nd=1.0+0.3 pos=centre note=...`); the session also falls back to
-   these if there is no display.
+   There is no allowed distance range: use whatever the room allows. "Start level" stays disabled until
+   the checklist is ticked and a reading is entered. Set `input_mode="terminal"` for typed prompts instead
+   (`d=2000 a=0.7 nd=1.0+0.3 pos=centre note=...`); the session also falls back to these if there is no
+   display.
 
    Then the script:
    - surveys (finds a readable exposure, locates the source, sizes the aperture and the annulus);

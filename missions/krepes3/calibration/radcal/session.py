@@ -194,7 +194,6 @@ class Session:
         self.page = None  # the live progress page (radcal.progress.Progress), created in run()
         self._ap = None
         self.gui = None  # radcal.gui.Gui when input_mode == "window"
-        self.advice = ""  # the last suggestion, shown in the level window
 
     # ------------------------------------------------------------------ io
     def log(self, msg: str = "") -> None:
@@ -534,7 +533,6 @@ class Session:
             if last.get("absolute") and dimmed:
                 msg = ("SESSION COMPLETE: every reachable setting is measured and the final drift check is done. "
                        "Finish the session (q, or 'Finish session' in the window).")
-                self.advice = msg
                 self.log("\n  " + msg)
                 if self.page is not None:
                     self.page.set(**{"next level": msg})
@@ -543,7 +541,6 @@ class Session:
             d_rep = 2000.0 if 2000.0 in sweep else (float(np.median(sweep)) if sweep else 2000.0)
             msg = (f"All reachable settings are measured. LAST STEP: back to the open port, no ND, d = {d_rep:g} mm "
                    "(a repeat of an earlier level: the whole-session drift check), then finish.")
-            self.advice = msg
             self.log("\n  " + msg)
             if self.page is not None:
                 self.page.set(**{"next level": msg})
@@ -595,8 +592,6 @@ class Session:
         elif od_now > 0:
             opts.append("remove the ND")
         self.log("  options: " + ("; ".join(opts) if opts else "none: change two things at once"))
-        self.advice = (f"Covers {best_n} missing settings, {n_bridge} shared with earlier levels. Equivalent options "
-                       "(pick what the room allows): " + ("; ".join(opts) if opts else "change two things at once"))
         if self.page is not None:
             self.page.set(**{"next level": f"{best_n} missing settings fit a level {F if F > 1 else 1 / F:.3g}x {word} "
                                            f"({n_bridge} shared with earlier levels): "
@@ -704,23 +699,24 @@ class Session:
                     default = {**default, **s.levels_plan[plan_idx]}
                 prompt = (f"\nLevel {len(levels) + 1}: set up the source and enter it "
                           f"[{self.describe(self.parse_level('', default))}]\n"
-                          "  1. place the source (mark the floor), on axis;  2. lens cap ON, laser distance (2-3 readings);\n"
-                          "  3. LENS CAP OFF, port uncapped, ND / pinhole as entered;  4. enter it:\n"
+                          "  1. lens cap ON, laser distance (2-3 readings);  2. LENS CAP OFF, port uncapped,\n"
+                          "  aperture / ND as entered;  3. enter it:\n"
                           "  (Enter = as shown; or e.g. 'd=2000 a=0.7 nd=1.0+0.3 pos=centre note=...'; q = finish): ")
                 if self.gui is not None:
                     n = len(levels) + 1
-                    self.log(f"\nLevel {n}: fill in the window (suggested: {self.describe(self.parse_level('', default))})")
+                    self.log(f"\nLevel {n}: fill in the window")
                     if self.page is not None:
                         self.page.set(**{"WAITING FOR YOU": f"set up level {n} and fill in the Level {n} window"})
                         self.page.write(force=True)
                     positions = sorted({str(x.get("pos", "centre")) for x in levels} | {"centre", "corner"})
-                    lv = self.gui.level(n, self.parse_level("", default), self.advice, s, positions, self.parse_level)
+                    # pre-set to what is on the bench (the previous level's aperture / ND / position)
+                    bench = levels[-1] if levels else dict(distance_mm=1.0, aperture_mm=s.apertures_mm[0], nd="", pos="centre")
+                    lv = self.gui.level(n, bench, s, positions, self.parse_level)
                     if self.page is not None:
                         self.page.set(**{"WAITING FOR YOU": None})
                     if lv is None:
                         self.log("  finished from the window")
                         break
-                    self.advice = ""
                 else:
                     try:
                         ans = self.ask(prompt)

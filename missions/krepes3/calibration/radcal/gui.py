@@ -1,51 +1,37 @@
-"""Input windows for the capture session (PyQt6, already an obs-utils dependency), so nothing is typed at a
-prompt: distances are entered as 2-3 laser readings (mean and spread checked), the aperture is picked from a
-list, ND filters are ticked, and the set-up's expected brightness is compared with the script's suggestion
-so a wrong digit or a forgotten filter shows up before any capture. A checklist must be ticked before the
-level can start.
+"""Input window for the capture session (PyQt6, already an obs-utils dependency), so nothing is typed at a
+prompt: the distance is entered as 2-3 laser readings (mean and spread shown), the aperture is picked from a
+list and the ND filters are ticked. A short checklist must be ticked before the level can start.
 """
 
 from __future__ import annotations
 
 import numpy as np
 
-from PyQt6 import QtCore, QtWidgets
+from PyQt6 import QtCore
 from PyQt6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
                              QFormLayout, QGridLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMessageBox,
                              QPushButton, QVBoxLayout, QWidget)
 
+# what must be true before every level's capture
 CHECKLIST = [
-    "Source in place, on axis, floor position marked",
-    "Lens cap ON for the laser; distance read 2-3 times (meter back edge on the cap, same setting as before)",
-    "LENS CAP OFF and the port uncapped",
-    "ND filters / pinhole exactly as ticked below",
+    "Distance read 2-3 times with the lens cap ON",
+    "Lens cap OFF, port uncapped",
+    "Aperture and ND filters in place as entered below",
 ]
 
 
-def _brightness(lv: dict, delta_mm: float) -> float:
-    """Relative irradiance at the lens: a^2 10^-OD / (d + delta)^2 (nominal OD)."""
-    return lv["aperture_mm"] ** 2 * 10 ** (-lv.get("nd_od_nominal", 0.0)) / (lv["distance_mm"] + delta_mm) ** 2
-
-
 class LevelDialog(QDialog):
-    def __init__(self, n: int, default: dict, advice: str, s, positions: list[str], parse):
+    def __init__(self, n: int, default: dict, s, positions: list[str], parse):
         super().__init__()
-        self.s, self.parse, self.default = s, parse, default
+        self.s, self.parse = s, parse
         self.result_level: dict | None = None
         self.finish = False
         self.setWindowTitle(f"Radiometric calibration: level {n}")
         self.setWindowFlag(QtCore.Qt.WindowType.WindowStaysOnTopHint, True)
-        self.setMinimumWidth(640)
+        self.setMinimumWidth(520)
         root = QVBoxLayout(self)
 
-        sug = QLabel(f"<b>Level {n}.</b> Suggested set-up: <b>d = {default['distance_mm']:g} mm, "
-                     f"{self._ap_name(default['aperture_mm'])}, ND {default.get('nd') or 'none'}, "
-                     f"{default.get('pos', 'centre')}</b>" + (f"<br><span style='color:gray'>{advice}</span>" if advice else ""))
-        sug.setWordWrap(True)
-        root.addWidget(sug)
-
-        # --- checklist
-        box = QGroupBox("Checklist (all must be ticked)")
+        box = QGroupBox(f"Level {n}: checklist")
         v = QVBoxLayout(box)
         self.checks = [QCheckBox(t) for t in CHECKLIST]
         for c in self.checks:
@@ -54,12 +40,12 @@ class LevelDialog(QDialog):
         root.addWidget(box)
 
         form = QFormLayout()
-        # --- distance readings
+        # --- distance readings (empty each level)
         row = QHBoxLayout()
         self.readings = []
         for i in range(3):
             sp = QDoubleSpinBox()
-            sp.setRange(0.0, 20000.0)
+            sp.setRange(0.0, 50000.0)
             sp.setDecimals(1)
             sp.setSuffix(" mm")
             sp.setSpecialValueText("-")  # 0 = not used
@@ -67,13 +53,13 @@ class LevelDialog(QDialog):
             sp.valueChanged.connect(self.update_state)
             self.readings.append(sp)
             row.addWidget(sp)
-        self.dist_info = QLabel()
         w = QWidget()
         w.setLayout(row)
         form.addRow("Distance readings", w)
+        self.dist_info = QLabel()
         form.addRow("", self.dist_info)
 
-        # --- aperture
+        # --- aperture, ND, position: pre-set to the previous level's (what is already on the bench)
         self.ap = QComboBox()
         for a in s.apertures_mm:
             self.ap.addItem(self._ap_name(a), a)
@@ -82,7 +68,6 @@ class LevelDialog(QDialog):
         self.ap.currentIndexChanged.connect(self.update_state)
         form.addRow("Aperture", self.ap)
 
-        # --- ND filters
         grid = QGridLayout()
         want = self._split_nd(default.get("nd", ""))
         self.nd_boxes = []
@@ -99,11 +84,10 @@ class LevelDialog(QDialog):
         w.setLayout(grid)
         form.addRow("ND filters in the beam", w)
         self.nd_other = QLineEdit()
-        self.nd_other.setPlaceholderText("anything else in the beam, e.g. window (leave empty if none)")
+        self.nd_other.setPlaceholderText("anything else in the beam (leave empty if none)")
         self.nd_other.textChanged.connect(self.update_state)
         form.addRow("Other in beam", self.nd_other)
 
-        # --- position, note
         self.pos = QComboBox()
         self.pos.setEditable(True)
         for p in ["centre"] + [p for p in positions if p != "centre"]:
@@ -115,7 +99,6 @@ class LevelDialog(QDialog):
         form.addRow("Note (optional)", self.note)
         root.addLayout(form)
 
-        # --- summary + buttons
         self.summary = QLabel()
         self.summary.setWordWrap(True)
         self.summary.setTextFormat(QtCore.Qt.TextFormat.RichText)
@@ -155,13 +138,13 @@ class LevelDialog(QDialog):
             warns.append(f"readings spread {max(r) - min(r):.1f} mm (> 3 mm): re-measure?")
         if not all(c.isChecked() for c in self.checks):
             errors.append("tick every checklist item")
+        if not r:
+            return None, errors, warns
         nds = [f"{c.property('od'):g}" for c in self.nd_boxes if c.isChecked()]
         other = self.nd_other.text().strip().replace(" ", "_")
         if other:
             nds.append(other)
-        if errors and not r:
-            return None, errors, warns
-        lv = dict(distance_mm=float(np.mean(r)) if r else 0.0, aperture_mm=float(self.ap.currentData()),
+        lv = dict(distance_mm=float(np.mean(r)), aperture_mm=float(self.ap.currentData()),
                   nd="+".join(nds), pos=self.pos.currentText().strip() or "centre")
         if self.note.text().strip():
             lv["note"] = self.note.text().strip()
@@ -170,33 +153,19 @@ class LevelDialog(QDialog):
         except ValueError as exc:
             errors.append(str(exc))
             return None, errors, warns
-        lv_ratio = None
-        if lv["distance_mm"] > 0:
-            d = self.s.pupil_offset_guess_mm
-            lv_ratio = _brightness(lv, d) / _brightness(self.parse("", self.default), d)
-            if not 0.77 <= lv_ratio <= 1.3:
-                warns.append(f"{lv_ratio:.2f}x the suggested set-up's brightness: not what was suggested. Check the "
-                             "distance, the aperture and the ND (fine if you meant to change it)")
-        self.ratio = lv_ratio
         return lv, errors, warns
 
     def update_state(self, *_):
         lv, errors, warns = self.values()
         r = [sp.value() for sp in self.readings if sp.value() > 0]
-        self.dist_info.setText(f"mean {np.mean(r):.1f} mm from {len(r)} reading(s)" + (
-            f", spread {max(r) - min(r):.1f} mm" if len(r) > 1 else "") if r else "enter the laser reading(s)")
-        lines = []
-        if lv is not None and lv["distance_mm"] > 0:
-            if 0.77 <= self.ratio <= 1.3:
-                lines.append(f"{self.ratio:.2f}x the suggested set-up's brightness")
-            nd_txt = lv["nd"] or "none"
-            absolute = (not lv["nd"]) and lv["pos"] == "centre" and lv["aperture_mm"] >= self.s.absolute_min_aperture_mm
-            lines.insert(0, f"<b>d = {lv['distance_mm']:.1f} mm, {self._ap_name(lv['aperture_mm'])}, ND {nd_txt} "
-                            f"(nominal OD {lv['nd_od_nominal']:g}), {lv['pos']}</b>; "
-                            + ("sets the absolute scale" if absolute else "relative level"))
-        html = "<br>".join(lines)
+        self.dist_info.setText((f"mean {np.mean(r):.1f} mm" + (f", spread {max(r) - min(r):.1f} mm" if len(r) > 1 else ""))
+                               if r else "")
+        html = ""
+        if lv is not None:
+            html = (f"<b>d = {lv['distance_mm']:.1f} mm, {self._ap_name(lv['aperture_mm'])}, "
+                    f"ND {lv['nd'] or 'none'}, {lv['pos']}</b>")
         if warns:
-            html += "<br><span style='color:#d35400'>" + "<br>".join("&#9888; " + w for w in warns) + "</span>"
+            html += "<br><span style='color:#d35400'>" + "<br>".join(warns) + "</span>"
         if errors:
             html += "<br><span style='color:#c0392b'>" + "<br>".join(errors) + "</span>"
         self.summary.setText(html)
@@ -230,10 +199,10 @@ class Gui:
             _APP = QApplication.instance() or QApplication([])
         self.app = _APP
 
-    def level(self, n, default, advice, s, positions, parse) -> dict | None:
+    def level(self, n, default, s, positions, parse) -> dict | None:
         """The level set-up; None = finish the session."""
         while True:
-            dlg = LevelDialog(n, default, advice, s, positions, parse)
+            dlg = LevelDialog(n, default, s, positions, parse)
             dlg.raise_()
             dlg.activateWindow()
             dlg.exec()
